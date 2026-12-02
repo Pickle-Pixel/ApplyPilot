@@ -136,8 +136,69 @@ def init_db(db_path: Path | str | None = None) -> sqlite3.Connection:
 
     # Run migrations for any columns added after initial schema
     ensure_columns(conn)
+    init_tracking_tables(conn)
 
     return conn
+
+
+def init_tracking_tables(conn: sqlite3.Connection) -> None:
+    """Create the application-tracking and outreach tables (idempotent).
+
+    applications: one row per submitted application, pointing at the frozen
+                  copy of the resume, cover letter and job description.
+    outreach:     one networking plan per job (who to look for, questions).
+    contacts:     people at the company, with the drafted message and whether
+                  it was sent.
+    """
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS applications (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_url           TEXT UNIQUE NOT NULL,
+            application_url   TEXT,
+            title             TEXT,
+            company           TEXT,
+            site              TEXT,
+            location          TEXT,
+            salary            TEXT,
+            fit_score         INTEGER,
+            applied_at        TEXT,
+            method            TEXT,
+            agent_model       TEXT,
+            duration_ms       INTEGER,
+            archive_dir       TEXT,
+            resume_pdf        TEXT,
+            resume_txt        TEXT,
+            resume_source     TEXT,
+            cover_letter      TEXT,
+            job_description   TEXT,
+            status            TEXT DEFAULT 'applied',
+            status_updated_at TEXT,
+            notes             TEXT
+        );
+        CREATE TABLE IF NOT EXISTS outreach (
+            job_url      TEXT PRIMARY KEY,
+            company      TEXT,
+            plan_json    TEXT,
+            plan_path    TEXT,
+            created_at   TEXT
+        );
+        CREATE TABLE IF NOT EXISTS contacts (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_url      TEXT NOT NULL,
+            company      TEXT,
+            name         TEXT,
+            headline     TEXT,
+            profile_url  TEXT NOT NULL,
+            role_type    TEXT,
+            note         TEXT,
+            status       TEXT DEFAULT 'drafted',
+            error        TEXT,
+            created_at   TEXT,
+            sent_at      TEXT,
+            UNIQUE (job_url, profile_url)
+        );
+    """)
+    conn.commit()
 
 
 # Complete column registry: column_name -> SQL type with optional default.
@@ -153,6 +214,7 @@ _ALL_COLUMNS: dict[str, str] = {
     "site": "TEXT",
     "strategy": "TEXT",
     "discovered_at": "TEXT",
+    "company": "TEXT",
     # Enrichment
     "full_description": "TEXT",
     "application_url": "TEXT",
