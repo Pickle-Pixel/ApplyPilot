@@ -125,7 +125,8 @@ def _run_tailor(min_score: int = 7, validation_mode: str = "normal") -> dict:
     """Stage: Resume tailoring — generate tailored resumes for high-fit jobs."""
     try:
         from applypilot.scoring.tailor import run_tailoring
-        run_tailoring(min_score=min_score, validation_mode=validation_mode)
+        # limit=0: tailor every qualifying job, not just the first 20
+        run_tailoring(min_score=min_score, limit=0, validation_mode=validation_mode)
         return {"status": "ok"}
     except Exception as e:
         log.error("Tailoring failed: %s", e)
@@ -136,7 +137,7 @@ def _run_cover(min_score: int = 7, validation_mode: str = "normal") -> dict:
     """Stage: Cover letter generation."""
     try:
         from applypilot.scoring.cover_letter import run_cover_letters
-        run_cover_letters(min_score=min_score, validation_mode=validation_mode)
+        run_cover_letters(min_score=min_score, limit=0, validation_mode=validation_mode)
         return {"status": "ok"}
     except Exception as e:
         log.error("Cover letter generation failed: %s", e)
@@ -291,6 +292,7 @@ def _run_stage_streaming(
 
     # For downstream stages: loop until upstream done + no pending work
     passes = 0
+    stalled = 0
     while not stop_event.is_set():
         # Wait for upstream to start producing work (first pass only)
         if passes == 0 and upstream and not tracker.is_done(upstream):
@@ -306,6 +308,19 @@ def _run_stage_streaming(
             except Exception as e:
                 log.error("Stage '%s' error (pass %d): %s", stage, passes, e)
                 passes += 1
+            # Stop if the stage makes no progress once upstream is done.
+            upstream_done = upstream is None or tracker.is_done(upstream)
+            if upstream_done and _count_pending(stage, min_score) >= pending:
+                stalled += 1
+                if stalled >= 3:
+                    if stage != "pdf":  # the pdf count never drops; that's expected
+                        log.error("Stage '%s' made no progress in 3 passes -- stopping it. "
+                                  "%d jobs stay queued for the next run.", stage, pending)
+                    break
+                if stop_event.wait(timeout=_STREAM_POLL_INTERVAL):
+                    break
+            else:
+                stalled = 0
         else:
             # No work right now
             upstream_done = upstream is None or tracker.is_done(upstream)
