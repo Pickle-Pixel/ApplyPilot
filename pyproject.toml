@@ -21,6 +21,7 @@ dependencies = [
     "typer>=0.9.0",
     "rich>=13.0",
     "httpx>=0.24",
+    "anthropic>=2.12",
     "beautifulsoup4>=4.12",
     "playwright>=1.40",
     "python-dotenv>=1.0",
@@ -30,6 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "ruff>=0.1"]
+tracing = ["langsmith>=0.16"]
 
 [project.scripts]
 applypilot = "applypilot.cli:app"

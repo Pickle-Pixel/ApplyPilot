@@ -9,9 +9,11 @@ hardcoded. Supports sequential search + detail fetching with proxy.
 
 import json
 import logging
+import random
 import re
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -45,9 +47,7 @@ def _load_location_filter(search_cfg: dict | None = None):
     if search_cfg is None:
         search_cfg = config.load_search_config()
 
-    accept = search_cfg.get("location_accept", [])
-    reject = search_cfg.get("location_reject_non_remote", [])
-    return accept, reject
+    return config.get_location_filters(search_cfg)
 
 
 def _location_ok(location: str | None, accept: list[str], reject: list[str]) -> bool:
@@ -151,6 +151,34 @@ def _urlopen(req, timeout=30):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _open_json(req, what: str, retries: int = 4) -> dict:
+    """Open a request and parse JSON, retrying rate limits and server errors.
+
+    429 and 5xx responses (and timeouts / dropped connections) are retried
+    with exponential backoff, honoring Retry-After when the server sends it.
+    Other HTTP errors (403, 404, ...) are raised immediately.
+    """
+    for attempt in range(retries + 1):
+        try:
+            with _urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == retries:
+                raise
+            wait = min(5 * (2 ** attempt), 120)
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            if retry_after and retry_after.isdigit():
+                wait = min(max(wait, int(retry_after)), 300)
+            log.warning("%s: HTTP %d -- waiting %ds, retry %d/%d", what, e.code, wait, attempt + 1, retries)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt == retries:
+                raise
+            wait = min(3 * (2 ** attempt), 60)
+            log.warning("%s: %s -- waiting %ds, retry %d/%d", what, e, wait, attempt + 1, retries)
+        time.sleep(wait * random.uniform(1.0, 1.3))
+    raise RuntimeError("unreachable")
+
+
 # -- Workday API -------------------------------------------------------------
 
 def workday_search(employer: dict, search_text: str, limit: int = 20, offset: int = 0) -> dict:
@@ -168,8 +196,7 @@ def workday_search(employer: dict, search_text: str, limit: int = 20, offset: in
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-    with _urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+    return _open_json(req, f"{employer['name']} (Workday)")
 
 
 def workday_detail(employer: dict, external_path: str) -> dict:
@@ -180,8 +207,7 @@ def workday_detail(employer: dict, external_path: str) -> dict:
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-    with _urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+    return _open_json(req, f"{employer['name']} (Workday)")
 
 
 # -- Search + paginate -------------------------------------------------------

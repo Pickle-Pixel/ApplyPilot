@@ -20,6 +20,7 @@ ENV_PATH = APP_DIR / ".env"
 TAILORED_DIR = APP_DIR / "tailored_resumes"
 COVER_LETTER_DIR = APP_DIR / "cover_letters"
 LOG_DIR = APP_DIR / "logs"
+APPLICATIONS_DIR = APP_DIR / "applications"
 
 # Chrome worker isolation
 CHROME_WORKER_DIR = APP_DIR / "chrome-workers"
@@ -87,7 +88,7 @@ def get_chrome_user_data() -> Path:
 
 def ensure_dirs():
     """Create all required directories."""
-    for d in [APP_DIR, TAILORED_DIR, COVER_LETTER_DIR, LOG_DIR, CHROME_WORKER_DIR, APPLY_WORKER_DIR]:
+    for d in [APP_DIR, TAILORED_DIR, COVER_LETTER_DIR, LOG_DIR, APPLICATIONS_DIR, CHROME_WORKER_DIR, APPLY_WORKER_DIR]:
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -171,6 +172,21 @@ DEFAULTS = {
 }
 
 
+def get_location_filters(search_cfg: dict) -> tuple[list[str], list[str]]:
+    """Return (accept, reject) location patterns from a search config.
+
+    Supports the documented format (``location: {accept_patterns, reject_patterns}``,
+    as in searches.example.yaml) and the legacy top-level keys
+    ``location_accept`` / ``location_reject_non_remote``.
+    """
+    loc_cfg = search_cfg.get("location") or {}
+    if not isinstance(loc_cfg, dict):
+        loc_cfg = {}
+    accept = loc_cfg.get("accept_patterns") or search_cfg.get("location_accept") or []
+    reject = loc_cfg.get("reject_patterns") or search_cfg.get("location_reject_non_remote") or []
+    return list(accept), list(reject)
+
+
 def load_env():
     """Load environment variables from ~/.applypilot/.env if it exists."""
     from dotenv import load_dotenv
@@ -192,8 +208,8 @@ TIER_LABELS = {
 
 TIER_COMMANDS: dict[int, list[str]] = {
     1: ["init", "run discover", "run enrich", "status", "dashboard"],
-    2: ["run score", "run tailor", "run cover", "run pdf", "run"],
-    3: ["apply"],
+    2: ["run score", "run tailor", "run cover", "run pdf", "run", "applications", "outreach"],
+    3: ["apply", "autopilot", "outreach --find-people", "outreach --send"],
 }
 
 
@@ -206,7 +222,7 @@ def get_tier() -> int:
     """
     load_env()
 
-    has_llm = any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL"))
+    has_llm = any(os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL"))
     if not has_llm:
         return 1
 
@@ -238,8 +254,8 @@ def check_tier(required: int, feature: str) -> None:
     _console = Console(stderr=True)
 
     missing: list[str] = []
-    if required >= 2 and not any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
-        missing.append("LLM API key — run [bold]applypilot init[/bold] or set GEMINI_API_KEY")
+    if required >= 2 and not any(os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
+        missing.append("LLM API key — run [bold]applypilot init[/bold] or set ANTHROPIC_API_KEY / GEMINI_API_KEY")
     if required >= 3:
         if not shutil.which("claude"):
             missing.append("Claude Code CLI — install from [bold]https://claude.ai/code[/bold]")

@@ -257,6 +257,254 @@ def apply(
 
 
 @app.command()
+def applications(
+    show: Optional[str] = typer.Option(None, "--show", help="Show one application in full (number, company, or URL)."),
+    status: Optional[str] = typer.Option(None, "--status", help="Only list applications with this follow-up status."),
+    set_status: Optional[str] = typer.Option(None, "--set-status", help="Application to update (number, company, or URL). Use with --to."),
+    to: Optional[str] = typer.Option(None, "--to", help="New status: applied, replied, screen, interview, offer, rejected, withdrawn, no_response."),
+    note: Optional[str] = typer.Option(None, "--note", help="Note to add with --set-status."),
+    export: Optional[str] = typer.Option(None, "--export", help="Write all applications to this CSV file."),
+    limit: int = typer.Option(50, "--limit", "-l", help="Rows to list (0 = all)."),
+) -> None:
+    """List the jobs you applied to, with the resume and job description used."""
+    _bootstrap()
+    from applypilot import tracking
+
+    added = tracking.backfill_applications()
+    if added:
+        console.print(f"[dim]Recorded {added} earlier application(s) that had no archive yet.[/dim]")
+
+    if set_status:
+        if not to:
+            console.print("[red]--set-status needs --to <status>.[/red]")
+            raise typer.Exit(code=1)
+        try:
+            updated = tracking.set_status(set_status, to, note)
+        except ValueError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
+        if not updated:
+            console.print(f"[red]No application matches:[/red] {set_status}")
+            raise typer.Exit(code=1)
+        console.print(f"[green]#{updated['id']} {updated['title']} @ {updated['company']} -> {updated['status']}[/green]")
+        return
+
+    if export:
+        n = tracking.export_csv(export)
+        console.print(f"[green]Wrote {n} application(s) to {export}[/green]")
+        return
+
+    if show:
+        a = tracking.find_application(show)
+        if not a:
+            console.print(f"[red]No application matches:[/red] {show}")
+            raise typer.Exit(code=1)
+        console.print(f"\n[bold]#{a['id']} {a['title']}[/bold] at [bold]{a['company'] or a['site']}[/bold]")
+        for label, key in (("Status", "status"), ("Applied", "applied_at"), ("Location", "location"),
+                           ("Salary", "salary"), ("Fit score", "fit_score"), ("Posting", "job_url"),
+                           ("Applied at", "application_url"), ("Resume used", "resume_pdf"),
+                           ("Resume text", "resume_txt"), ("Cover letter", "cover_letter"),
+                           ("Job description", "job_description"), ("Folder", "archive_dir"),
+                           ("Notes", "notes")):
+            if a.get(key) not in (None, ""):
+                console.print(f"  {label + ':':<17}{a[key]}", markup=False, highlight=False)
+        from applypilot.database import get_connection
+        conn = get_connection()
+        plan = conn.execute("SELECT plan_path FROM outreach WHERE job_url = ?", (a["job_url"],)).fetchone()
+        if plan:
+            console.print(f"  {'Outreach plan:':<17}{plan['plan_path']}", markup=False, highlight=False)
+        people = conn.execute("SELECT name, headline, status, profile_url FROM contacts WHERE job_url = ?",
+                              (a["job_url"],)).fetchall()
+        for c in people:
+            console.print(f"  - {c['name']} ({c['status']}): {c['headline']}  {c['profile_url']}",
+                          markup=False, highlight=False)
+        console.print()
+        return
+
+    apps = tracking.list_applications(status=status, limit=limit)
+    if not apps:
+        console.print("No applications recorded yet. They appear here as [bold]applypilot apply[/bold] submits them.")
+        return
+    table = Table(title=f"Applications ({len(apps)})", show_header=True, header_style="bold cyan")
+    for col in ("#", "Applied", "Status", "Company", "Title", "Score", "Resume", "People"):
+        table.add_column(col)
+    for a in apps:
+        people = f"{a['contacted']}/{a['contacts']}" if a["contacts"] else ("plan" if a["outreach_path"] else "-")
+        table.add_row(str(a["id"]), (a["applied_at"] or "")[:10], a["status"] or "",
+                      (a["company"] or a["site"] or "")[:28], (a["title"] or "")[:44],
+                      str(a["fit_score"] or ""), "yes" if a["resume_pdf"] else "missing", people)
+    console.print(table)
+    console.print("[dim]People = requests sent / people found. "
+                  "Details: applypilot applications --show <#>[/dim]")
+
+
+@app.command()
+def outreach(
+    url: Optional[str] = typer.Option(None, "--url", help="Only this job (URL or part of it). Works before applying too."),
+    min_score: Optional[int] = typer.Option(None, "--min-score", help="Also plan for unapplied jobs scoring at least this."),
+    limit: int = typer.Option(10, "--limit", "-l", help="Max jobs to work on in this run."),
+    find_people: bool = typer.Option(False, "--find-people", help="Search LinkedIn (browser) for people at each company."),
+    send: bool = typer.Option(False, "--send", help="Send the drafted connection requests with their notes."),
+    max_send: int = typer.Option(5, "--max-send", help="Max connection requests to send in this run."),
+    people: int = typer.Option(6, "--people", help="People to look for per company."),
+    model: str = typer.Option("sonnet", "--model", "-m", help="Claude Code model for the browser steps."),
+    refresh: bool = typer.Option(False, "--refresh", help="Rewrite plans that already exist."),
+    login: bool = typer.Option(False, "--login", help="Open the outreach browser so you can sign in to LinkedIn once."),
+    headless: bool = typer.Option(False, "--headless", help="Run the browser without a window."),
+) -> None:
+    """Plan LinkedIn outreach for applied jobs: who to contact, what to say, what to ask."""
+    _bootstrap()
+    from applypilot.config import check_tier
+    from applypilot import outreach as oc
+    from applypilot.database import get_connection
+
+    if login:
+        check_tier(3, "LinkedIn outreach browser")
+        oc.linkedin_login()
+        console.print("[green]Saved. The outreach browser keeps this LinkedIn session.[/green]")
+        return
+
+    check_tier(2, "outreach planning")
+    conn = get_connection()
+
+    if url:
+        row = conn.execute("SELECT url FROM jobs WHERE url = ? OR application_url = ? OR url LIKE ? LIMIT 1",
+                           (url, url, f"%{url}%")).fetchone()
+        if not row:
+            console.print(f"[red]No job matches:[/red] {url}")
+            raise typer.Exit(code=1)
+        targets = [row["url"]]
+        to_plan = targets if (refresh or not oc.get_plan(row["url"])) else []
+    elif refresh:
+        to_plan = [r["job_url"] for r in conn.execute("SELECT job_url FROM outreach LIMIT ?", (limit or -1,))]
+        targets = None
+    else:
+        to_plan = oc.jobs_needing_plans(min_score=min_score, limit=limit)
+        targets = None
+
+    planned = 0
+    for job_url in to_plan:
+        try:
+            job, plan, path = oc.plan_for_job(job_url, refresh=refresh)
+        except Exception as e:
+            console.print(f"[yellow]Skipped[/yellow] {job_url[:70]}: {e}", highlight=False)
+            from applypilot.llm import is_fatal_llm_error
+            if is_fatal_llm_error(e):
+                raise typer.Exit(code=1)
+            continue
+        planned += 1
+        console.print(f"[green]Plan:[/green] {job['title']} @ {job['company']}", highlight=False)
+        console.print(f"      {path}", markup=False, highlight=False)
+    if planned == 0 and not (find_people or send):
+        if url:
+            console.print(f"Plan already exists: {conn.execute('SELECT plan_path FROM outreach WHERE job_url = ?', (targets[0],)).fetchone()[0]}",
+                          markup=False, highlight=False)
+        else:
+            console.print("Nothing to plan: every applied job already has an outreach plan. "
+                          "Use --min-score N to plan for strong matches before applying, or --url for one job.")
+
+    if not (find_people or send):
+        if planned:
+            console.print("\n[dim]Next: applypilot outreach --find-people   (needs applypilot outreach --login once)[/dim]")
+        return
+
+    check_tier(3, "LinkedIn outreach browser")
+    try:
+        with oc._browser(headless=headless) as port:
+            if find_people:
+                jobs = targets if targets else oc.jobs_needing_people(limit=limit)
+                for job_url in jobs:
+                    found = oc.find_people(job_url, port, model=model, max_people=people)
+                    console.print(f"[green]{len(found)} people[/green] for {job_url[:80]}", highlight=False)
+                    for p in found:
+                        console.print(f"   {p['name']} ({p['role_type']}): {p['headline'][:70]}",
+                                      markup=False, highlight=False)
+                        console.print(f"      note: {p['note']}", markup=False, highlight=False)
+            if send:
+                def _report(contact, status):
+                    console.print(f"   {status}: {contact['name']} @ {contact['company']}",
+                                  markup=False, highlight=False)
+                counts = oc.send_requests(port, job_url=targets[0] if targets else None,
+                                          max_send=max_send, model=model, on_result=_report)
+                console.print(f"[bold]Sent {counts['sent']} connection request(s)[/bold] "
+                              f"({counts['failed']} failed, {counts['pending'] + counts['connected']} already pending/connected; "
+                              f"{oc.sent_today()}/{oc.DAILY_SEND_CAP} today)")
+    except oc.OutreachHalt as e:
+        console.print(f"\n[bold red]Stopped:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Stopped.[/yellow]")
+    if find_people and not send:
+        console.print("\n[dim]Review the notes (applypilot applications --show <#>), "
+                      "then send with: applypilot outreach --send[/dim]")
+
+
+@app.command()
+def autopilot(
+    min_score: int = typer.Option(7, "--min-score", help="Minimum fit score to tailor and apply."),
+    apply_limit: int = typer.Option(25, "--apply-limit", help="Max applications per cycle."),
+    workers: int = typer.Option(1, "--workers", "-w", help="Parallel apply browsers."),
+    model: str = typer.Option("haiku", "--model", "-m", help="Claude Code model for the apply agent."),
+    every: float = typer.Option(0, "--every", help="Repeat every N hours (0 = run one cycle and exit)."),
+    skip_discover: bool = typer.Option(False, "--skip-discover", help="Use the jobs already in the database."),
+    no_outreach: bool = typer.Option(False, "--no-outreach", help="Do not write outreach plans after applying."),
+    headless: bool = typer.Option(False, "--headless", help="Run apply browsers without a window."),
+) -> None:
+    """Hands-off loop: find jobs, score, tailor, apply, record, and plan outreach."""
+    import time as _time
+
+    _bootstrap()
+    from applypilot.config import check_tier
+    from applypilot.database import get_connection
+
+    check_tier(3, "autopilot")
+    stages = ["enrich", "score", "tailor", "cover", "pdf"] if skip_discover else ["all"]
+    cycle = 0
+    while True:
+        cycle += 1
+        console.print(f"\n[bold blue]Autopilot cycle {cycle}[/bold blue]")
+
+        from applypilot.pipeline import run_pipeline
+        result = run_pipeline(stages=stages, min_score=min_score, workers=workers)
+        if result.get("errors"):
+            console.print("[yellow]Some pipeline stages reported errors; applying to what is ready.[/yellow]")
+
+        conn = get_connection()
+        ready = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE tailored_resume_path IS NOT NULL "
+            "AND (apply_status IS NULL OR apply_status = 'failed') AND fit_score >= ?", (min_score,)
+        ).fetchone()[0]
+        console.print(f"Ready to apply: {ready}")
+        if ready:
+            from applypilot.apply import launcher
+            launcher.main(limit=min(apply_limit, ready), min_score=min_score, headless=headless,
+                          model=model, workers=workers)
+            if launcher._halt_reason:
+                raise typer.Exit(code=1)
+
+        from applypilot import tracking
+        tracking.backfill_applications()
+        if not no_outreach:
+            from applypilot import outreach as oc
+            for job_url in oc.jobs_needing_plans(limit=apply_limit):
+                try:
+                    job, _, path = oc.plan_for_job(job_url)
+                    console.print(f"[green]Outreach plan:[/green] {job['title']} @ {job['company']}", highlight=False)
+                except Exception as e:
+                    console.print(f"[yellow]No outreach plan[/yellow] for {job_url[:70]}: {e}", highlight=False)
+
+        total = conn.execute("SELECT COUNT(*) FROM applications").fetchone()[0]
+        console.print(f"[bold]Applications so far: {total}[/bold]  (applypilot applications)")
+        if every <= 0:
+            break
+        console.print(f"[dim]Next cycle in {every:g} hour(s). Ctrl+C to stop.[/dim]")
+        try:
+            _time.sleep(every * 3600)
+        except KeyboardInterrupt:
+            break
+
+
+@app.command()
 def status() -> None:
     """Show pipeline statistics from the database."""
     _bootstrap()
@@ -380,10 +628,14 @@ def doctor() -> None:
 
     # --- Tier 2 checks ---
     import os
+    has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
     has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
     has_openai = bool(os.environ.get("OPENAI_API_KEY"))
     has_local = bool(os.environ.get("LLM_URL"))
-    if has_gemini:
+    if has_anthropic and not has_local:
+        from applypilot.llm import _detect_provider
+        results.append(("LLM API key", ok_mark, f"Anthropic Claude ({_detect_provider()[1]})"))
+    elif has_gemini:
         model = os.environ.get("LLM_MODEL", "gemini-2.0-flash")
         results.append(("LLM API key", ok_mark, f"Gemini ({model})"))
     elif has_openai:

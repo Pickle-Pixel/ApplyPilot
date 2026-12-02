@@ -5,15 +5,18 @@ postings. All personal data (name, skills, achievements) comes from the user's
 profile at runtime. No hardcoded personal information.
 """
 
+import hashlib
 import json
 import logging
 import re
 import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 from applypilot.config import COVER_LETTER_DIR, RESUME_PATH, load_profile
 from applypilot.database import get_connection, get_jobs_by_stage
-from applypilot.llm import get_client
+from applypilot.llm import default_llm_workers, get_client, is_fatal_llm_error, is_llm_api_error
+from applypilot.tracing import traceable
 from applypilot.scoring.validator import (
     BANNED_WORDS,
     LLM_LEAK_PHRASES,
@@ -117,6 +120,7 @@ def _strip_preamble(text: str) -> str:
 
 # ── Core Generation ──────────────────────────────────────────────────────
 
+@traceable(name="generate_cover_letter")
 def generate_cover_letter(
     resume_text: str, job: dict, profile: dict,
     max_retries: int = 3, validation_mode: str = "normal",
@@ -185,6 +189,43 @@ def generate_cover_letter(
 
 # ── Batch Entry Point ────────────────────────────────────────────────────
 
+def _url_tag(url: str) -> str:
+    """Short stable tag so two jobs with the same title at one company get separate files."""
+    return hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
+
+
+# Stop the stage after this many provider errors in a row.
+_MAX_CONSECUTIVE_API_ERRORS = 5
+
+
+def _cover_one(job: dict, resume_text: str, profile: dict, validation_mode: str) -> dict:
+    """Write and save the cover letter for one job. Raises on LLM errors."""
+    letter = generate_cover_letter(resume_text, job, profile, validation_mode=validation_mode)
+
+    safe_title = re.sub(r"[^\w\s-]", "", job["title"])[:50].strip().replace(" ", "_")
+    safe_site = re.sub(r"[^\w\s-]", "", job["site"])[:20].strip().replace(" ", "_")
+    prefix = f"{safe_site}_{safe_title}_{_url_tag(job['url'])}"
+
+    cl_path = COVER_LETTER_DIR / f"{prefix}_CL.txt"
+    cl_path.write_text(letter, encoding="utf-8")
+
+    # Generate PDF (best-effort)
+    pdf_path = None
+    try:
+        from applypilot.scoring.pdf import convert_to_pdf
+        pdf_path = str(convert_to_pdf(cl_path))
+    except Exception:
+        log.debug("PDF generation failed for %s", cl_path, exc_info=True)
+
+    return {
+        "url": job["url"],
+        "path": str(cl_path),
+        "pdf_path": pdf_path,
+        "title": job["title"],
+        "site": job["site"],
+    }
+
+
 def run_cover_letters(min_score: int = 7, limit: int = 20,
                       validation_mode: str = "normal") -> dict:
     """Generate cover letters for high-scoring jobs that have tailored resumes.
@@ -209,7 +250,7 @@ def run_cover_letters(min_score: int = 7, limit: int = 20,
         "AND (cover_letter_path IS NULL OR cover_letter_path = '') "
         "AND COALESCE(cover_attempts, 0) < ? "
         "ORDER BY fit_score DESC LIMIT ?",
-        (min_score, MAX_ATTEMPTS, limit),
+        (min_score, MAX_ATTEMPTS, limit if limit > 0 else -1),  # LIMIT -1 = no cap
     ).fetchall()
 
     if not jobs:
@@ -222,45 +263,60 @@ def run_cover_letters(min_score: int = 7, limit: int = 20,
         jobs = [dict(zip(columns, row)) for row in jobs]
 
     COVER_LETTER_DIR.mkdir(parents=True, exist_ok=True)
+    workers = max(1, min(default_llm_workers(), len(jobs)))
     log.info(
-        "Generating cover letters for %d jobs (score >= %d)...",
-        len(jobs), min_score,
+        "Generating cover letters for %d jobs (score >= %d, %d at a time)...",
+        len(jobs), min_score, workers,
     )
     t0 = time.time()
     completed = 0
-    results: list[dict] = []
+    saved = 0
     error_count = 0
+    consecutive_api_errors = 0
+    abort_reason: str | None = None
 
-    for job in jobs:
-        completed += 1
-        try:
-            letter = generate_cover_letter(resume_text, job, profile,
-                                          validation_mode=validation_mode)
-
-            # Build safe filename prefix
-            safe_title = re.sub(r"[^\w\s-]", "", job["title"])[:50].strip().replace(" ", "_")
-            safe_site = re.sub(r"[^\w\s-]", "", job["site"])[:20].strip().replace(" ", "_")
-            prefix = f"{safe_site}_{safe_title}"
-
-            cl_path = COVER_LETTER_DIR / f"{prefix}_CL.txt"
-            cl_path.write_text(letter, encoding="utf-8")
-
-            # Generate PDF (best-effort)
-            pdf_path = None
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cover")
+    futures = {pool.submit(_cover_one, job, resume_text, profile, validation_mode): job for job in jobs}
+    try:
+        for fut in as_completed(futures):
+            job = futures[fut]
+            completed += 1
+            now = datetime.now(timezone.utc).isoformat()
             try:
-                from applypilot.scoring.pdf import convert_to_pdf
-                pdf_path = str(convert_to_pdf(cl_path))
-            except Exception:
-                log.debug("PDF generation failed for %s", cl_path, exc_info=True)
+                result = fut.result()
+            except CancelledError:
+                continue
+            except Exception as e:
+                error_count += 1
+                log.error("%d/%d [ERROR] %s -- %s", completed, len(jobs), job["title"][:40], e)
+                if is_llm_api_error(e):
+                    # Provider/network errors don't count against the job's attempts.
+                    consecutive_api_errors += 1
+                    if not abort_reason:
+                        if is_fatal_llm_error(e):
+                            abort_reason = str(e)
+                        elif consecutive_api_errors >= _MAX_CONSECUTIVE_API_ERRORS:
+                            abort_reason = f"{consecutive_api_errors} LLM errors in a row (last: {e})"
+                        if abort_reason:
+                            # Keep looping so finished letters are still saved.
+                            for f in futures:
+                                f.cancel()
+                else:
+                    conn.execute(
+                        "UPDATE jobs SET cover_attempts=COALESCE(cover_attempts,0)+1 WHERE url=?",
+                        (job["url"],),
+                    )
+                    conn.commit()
+                continue
 
-            result = {
-                "url": job["url"],
-                "path": str(cl_path),
-                "pdf_path": pdf_path,
-                "title": job["title"],
-                "site": job["site"],
-            }
-            results.append(result)
+            consecutive_api_errors = 0
+            conn.execute(
+                "UPDATE jobs SET cover_letter_path=?, cover_letter_at=?, "
+                "cover_attempts=COALESCE(cover_attempts,0)+1 WHERE url=?",
+                (result["path"], now, result["url"]),
+            )
+            conn.commit()
+            saved += 1
 
             elapsed = time.time() - t0
             rate = completed / elapsed if elapsed > 0 else 0
@@ -268,35 +324,17 @@ def run_cover_letters(min_score: int = 7, limit: int = 20,
                 "%d/%d [OK] | %.1f jobs/min | %s",
                 completed, len(jobs), rate * 60, result["title"][:40],
             )
-        except Exception as e:
-            result = {
-                "url": job["url"], "title": job["title"], "site": job["site"],
-                "path": None, "pdf_path": None, "error": str(e),
-            }
-            error_count += 1
-            results.append(result)
-            log.error("%d/%d [ERROR] %s -- %s", completed, len(jobs), job["title"][:40], e)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    # Persist to DB: increment attempt counter for ALL, save path only for successes
-    now = datetime.now(timezone.utc).isoformat()
-    saved = 0
-    for r in results:
-        if r.get("path"):
-            conn.execute(
-                "UPDATE jobs SET cover_letter_path=?, cover_letter_at=?, "
-                "cover_attempts=COALESCE(cover_attempts,0)+1 WHERE url=?",
-                (r["path"], now, r["url"]),
-            )
-            saved += 1
-        else:
-            conn.execute(
-                "UPDATE jobs SET cover_attempts=COALESCE(cover_attempts,0)+1 WHERE url=?",
-                (r["url"],),
-            )
-    conn.commit()
+    if abort_reason:
+        log.error("Cover letters stopped early: %s. Finished letters are saved; the rest stay queued.", abort_reason)
 
     elapsed = time.time() - t0
     log.info("Cover letters done in %.1fs: %d generated, %d errors", elapsed, saved, error_count)
+
+    if abort_reason:
+        raise RuntimeError(f"cover letters stopped early: {abort_reason}")
 
     return {
         "generated": saved,

@@ -9,11 +9,13 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
-from applypilot.config import RESUME_PATH, load_profile
+from applypilot.config import RESUME_PATH, load_profile, load_search_config
 from applypilot.database import get_connection, get_jobs_by_stage
-from applypilot.llm import get_client
+from applypilot.llm import default_llm_workers, get_client, is_fatal_llm_error
+from applypilot.tracing import traceable
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +72,7 @@ def _parse_score_response(response: str) -> dict:
     return {"score": score, "keywords": keywords, "reasoning": reasoning}
 
 
+@traceable(name="score_job")
 def score_job(resume_text: str, job: dict) -> dict:
     """Score a single job against the resume.
 
@@ -92,13 +95,30 @@ def score_job(resume_text: str, job: dict) -> dict:
         {"role": "user", "content": f"RESUME:\n{resume_text}\n\n---\n\nJOB POSTING:\n{job_text}"},
     ]
 
-    try:
-        client = get_client()
+    # Errors propagate: a failed request must never be saved as a score.
+    client = get_client()
+    for attempt in range(2):
         response = client.chat(messages, max_tokens=512, temperature=0.2)
-        return _parse_score_response(response)
-    except Exception as e:
-        log.error("LLM error scoring job '%s': %s", job.get("title", "?"), e)
-        return {"score": 0, "keywords": "", "reasoning": f"LLM error: {e}"}
+        result = _parse_score_response(response)
+        if result["score"] > 0:
+            return result
+        log.warning("Unparseable score response for '%s' (attempt %d/2)", job.get("title", "?"), attempt + 1)
+    raise ValueError(f"LLM did not return a SCORE line: {response[:120]!r}")
+
+
+def _excluded_title(title: str | None, exclude_titles: list[str]) -> str | None:
+    """Return the exclude_titles pattern this title matches, if any."""
+    if not title:
+        return None
+    t = title.lower()
+    for pattern in exclude_titles:
+        if pattern.lower() in t:
+            return pattern
+    return None
+
+
+# Stop the stage after this many failures in a row.
+_MAX_CONSECUTIVE_ERRORS = 8
 
 
 def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
@@ -131,38 +151,81 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
         columns = jobs[0].keys()
         jobs = [dict(zip(columns, row)) for row in jobs]
 
-    log.info("Scoring %d jobs sequentially...", len(jobs))
+    now = datetime.now(timezone.utc).isoformat()
+
+    # Titles excluded in searches.yaml get score 0 without an LLM call.
+    exclude_titles = load_search_config().get("exclude_titles") or []
+    skipped_titles = 0
+    to_score: list[dict] = []
+    for job in jobs:
+        pattern = _excluded_title(job.get("title"), exclude_titles)
+        if pattern:
+            conn.execute(
+                "UPDATE jobs SET fit_score = 0, score_reasoning = ?, scored_at = ? WHERE url = ?",
+                (f"\nSkipped without scoring: title matches exclude_titles pattern '{pattern}'", now, job["url"]),
+            )
+            skipped_titles += 1
+        else:
+            to_score.append(job)
+    conn.commit()
+    if skipped_titles:
+        log.info("Skipped %d jobs whose title matches exclude_titles (no LLM call)", skipped_titles)
+
+    workers = max(1, min(default_llm_workers(), len(to_score) or 1))
+    log.info("Scoring %d jobs (%d at a time)...", len(to_score), workers)
     t0 = time.time()
     completed = 0
     errors = 0
+    consecutive_errors = 0
+    abort_reason: str | None = None
     results: list[dict] = []
 
-    for job in jobs:
-        result = score_job(resume_text, job)
-        result["url"] = job["url"]
-        completed += 1
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="score")
+    futures = {pool.submit(score_job, resume_text, job): job for job in to_score}
+    try:
+        for fut in as_completed(futures):
+            job = futures[fut]
+            completed += 1
+            try:
+                result = fut.result()
+            except CancelledError:
+                continue
+            except Exception as e:
+                errors += 1
+                consecutive_errors += 1
+                log.error("[%d/%d] not scored (will retry next run): %s -- %s",
+                          completed, len(to_score), job.get("title", "?")[:50], e)
+                if not abort_reason:
+                    if is_fatal_llm_error(e):
+                        abort_reason = str(e)
+                    elif consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
+                        abort_reason = f"{consecutive_errors} LLM errors in a row (last: {e})"
+                    if abort_reason:
+                        # Keep looping so finished results are still saved.
+                        for f in futures:
+                            f.cancel()
+                continue
 
-        if result["score"] == 0:
-            errors += 1
+            consecutive_errors = 0
+            conn.execute(
+                "UPDATE jobs SET fit_score = ?, score_reasoning = ?, scored_at = ? WHERE url = ?",
+                (result["score"], f"{result['keywords']}\n{result['reasoning']}", now, job["url"]),
+            )
+            conn.commit()
+            results.append(result)
+            log.info("[%d/%d] score=%d  %s", completed, len(to_score), result["score"], job.get("title", "?")[:60])
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-        results.append(result)
-
-        log.info(
-            "[%d/%d] score=%d  %s",
-            completed, len(jobs), result["score"], job.get("title", "?")[:60],
-        )
-
-    # Write scores to DB
-    now = datetime.now(timezone.utc).isoformat()
-    for r in results:
-        conn.execute(
-            "UPDATE jobs SET fit_score = ?, score_reasoning = ?, scored_at = ? WHERE url = ?",
-            (r["score"], f"{r['keywords']}\n{r['reasoning']}", now, r["url"]),
-        )
-    conn.commit()
+    if abort_reason:
+        log.error("Scoring stopped early: %s. %d scored and saved; the rest stay queued for the next run.",
+                  abort_reason, len(results))
 
     elapsed = time.time() - t0
     log.info("Done: %d scored in %.1fs (%.1f jobs/sec)", len(results), elapsed, len(results) / elapsed if elapsed > 0 else 0)
+
+    if abort_reason:
+        raise RuntimeError(f"scoring stopped early: {abort_reason}")
 
     # Score distribution
     dist = conn.execute("""

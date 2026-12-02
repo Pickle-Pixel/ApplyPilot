@@ -26,13 +26,15 @@ from applypilot import config
 from applypilot.config import DB_PATH
 from applypilot.database import get_connection, init_db, ensure_columns
 from applypilot.llm import get_client
+from applypilot.tracing import traceable
 
 log = logging.getLogger(__name__)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 # Sites that block scraping -- skip detail extraction entirely
-SKIP_DETAIL_SITES = {"glassdoor", "google", "Workopolis"}
+# linkedin descriptions are fetched in discovery/jobspy.py.
+SKIP_DETAIL_SITES = {"glassdoor", "google", "Workopolis", "linkedin"}
 
 # Module-level proxy config (set from CLI or caller)
 _PROXY_CONFIG: dict | None = None
@@ -444,6 +446,7 @@ def clean_content_html(html: str) -> str:
     return str(soup)
 
 
+@traceable(name="enrich_extract_with_llm")
 def extract_with_llm(page, url: str) -> dict:
     """Send focused HTML to LLM for extraction. Fallback tier."""
     content = extract_main_content(page)
@@ -526,6 +529,7 @@ SITE_DELAYS = {
 
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 PERMANENT_FAILURES = {404, 410, 451}
+_NAV_RETRIES = 2
 
 
 def scrape_detail_page(page, url: str) -> dict:
@@ -539,25 +543,40 @@ def scrape_detail_page(page, url: str) -> dict:
     }
     t0 = time.time()
 
-    try:
-        resp = page.goto(url, timeout=45000)
-        if resp and resp.status in PERMANENT_FAILURES:
-            result["error"] = f"HTTP {resp.status}"
+    # Retry 429s, server errors and timeouts with backoff.
+    for attempt in range(_NAV_RETRIES + 1):
+        last_attempt = attempt == _NAV_RETRIES
+        try:
+            resp = page.goto(url, timeout=45000)
+            if resp and resp.status in PERMANENT_FAILURES:
+                result["error"] = f"HTTP {resp.status}"
+                result["elapsed"] = time.time() - t0
+                return result
+            if resp and resp.status in RETRYABLE_STATUSES:
+                if last_attempt:
+                    result["error"] = f"HTTP {resp.status}"
+                    result["elapsed"] = time.time() - t0
+                    return result
+                wait = (30 if resp.status == 429 else 5) * (2 ** attempt)
+                log.warning("  HTTP %d -- waiting %ds, retry %d/%d", resp.status, wait, attempt + 1, _NAV_RETRIES)
+                time.sleep(wait)
+                continue
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            break
+        except Exception as e:
+            err_str = str(e)
+            is_timeout = "timeout" in err_str.lower()
+            if is_timeout and not last_attempt:
+                log.warning("  page load timed out -- retry %d/%d", attempt + 1, _NAV_RETRIES)
+                time.sleep(5 * (attempt + 1))
+                continue
+            result["error"] = "timeout" if is_timeout else err_str[:200]
             result["elapsed"] = time.time() - t0
             return result
-        page.wait_for_load_state("domcontentloaded", timeout=15000)
-        try:
-            page.wait_for_load_state("networkidle", timeout=10000)
-        except Exception:
-            pass
-    except Exception as e:
-        err_str = str(e)
-        if "timeout" in err_str.lower():
-            result["error"] = "timeout"
-        else:
-            result["error"] = err_str[:200]
-        result["elapsed"] = time.time() - t0
-        return result
 
     intel = collect_detail_intelligence(page)
 

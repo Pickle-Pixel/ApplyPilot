@@ -59,6 +59,46 @@ if platform.system() != "Windows":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 
+# Hard cap on one application attempt.
+APPLY_TIMEOUT = int(os.environ.get("APPLYPILOT_APPLY_TIMEOUT", "900"))
+
+# Pause after a Claude Code usage limit, doubling each time in a row.
+_LIMIT_PAUSE_BASE = 300
+_LIMIT_PAUSE_MAX = 3600
+_LIMIT_MAX_PAUSES = 8
+
+_LIMIT_RE = re.compile(
+    r"usage limit|rate.?limit|limit reached|hit your limit|too many requests|"
+    r"\b429\b|\b529\b|overloaded|server error|\b50[0234]\b|connection error|timed? ?out",
+    re.IGNORECASE,
+)
+_AUTH_RE = re.compile(
+    r"invalid api key|authentication|unauthorized|\b401\b|/login|not logged in|"
+    r"credit balance|billing|oauth token|subscription",
+    re.IGNORECASE,
+)
+
+# Set when all workers should stop (e.g. Claude Code is logged out).
+_halt_reason: str | None = None
+
+
+def _classify_claude_failure(error_texts: list[str]) -> str | None:
+    """Return 'auth', 'limit', or None for Claude Code's own error messages.
+
+    Only looks at errors reported by Claude Code itself (the final result
+    marked is_error, or an API error on a message) -- never the agent's
+    narration, which may mention a job site's 429 or login page.
+    """
+    text = " ".join(t for t in error_texts if t)
+    if not text:
+        return None
+    if _AUTH_RE.search(text):
+        return "auth"
+    if _LIMIT_RE.search(text):
+        return "limit"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # MCP config
 # ---------------------------------------------------------------------------
@@ -107,7 +147,8 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
             like = f"%{target_url.split('?')[0].rstrip('/')}%"
             row = conn.execute("""
                 SELECT url, title, site, application_url, tailored_resume_path,
-                       fit_score, location, full_description, cover_letter_path
+                       fit_score, location, full_description, cover_letter_path,
+                       company, strategy
                 FROM jobs
                 WHERE (url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ?)
                   AND tailored_resume_path IS NOT NULL
@@ -129,7 +170,8 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                 params.extend(blocked_patterns)
             row = conn.execute(f"""
                 SELECT url, title, site, application_url, tailored_resume_path,
-                       fit_score, location, full_description, cover_letter_path
+                       fit_score, location, full_description, cover_letter_path,
+                       company, strategy
                 FROM jobs
                 WHERE tailored_resume_path IS NOT NULL
                   AND (apply_status IS NULL OR apply_status = 'failed')
@@ -155,7 +197,9 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
             )
             conn.commit()
             logger.info("Skipping manual ATS: %s", row["url"][:80])
-            return None
+            if target_url:
+                return None
+            return acquire_job(min_score=min_score, worker_id=worker_id)
 
         now = datetime.now(timezone.utc).isoformat()
         conn.execute("""
@@ -270,6 +314,9 @@ def mark_job(url: str, status: str, reason: str | None = None) -> None:
             WHERE url = ?
         """, (reason or "manual", url))
     conn.commit()
+    if status == "applied":
+        from applypilot.tracking import record_application
+        record_application(url, method="manual")
 
 
 def reset_failed() -> int:
@@ -309,6 +356,13 @@ def run_job(job: dict, port: int, worker_id: int = 0,
     resume_text = ""
     if txt_path and txt_path.exists():
         resume_text = txt_path.read_text(encoding="utf-8")
+
+    # For job boards `site` is the board, not the employer.
+    try:
+        from applypilot.tracking import resolve_company
+        resolve_company(job)
+    except Exception:
+        logger.debug("company lookup failed", exc_info=True)
 
     # Build the prompt
     agent_prompt = prompt_mod.build_prompt(
@@ -367,6 +421,9 @@ def run_job(job: dict, port: int, worker_id: int = 0,
     start = time.time()
     stats: dict = {}
     proc = None
+    claude_errors: list[str] = []   # errors from Claude Code itself, not the job
+    timed_out = threading.Event()
+    watchdog: threading.Timer | None = None
 
     try:
         proc = subprocess.Popen(
@@ -383,6 +440,15 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         with _claude_lock:
             _claude_procs[worker_id] = proc
 
+        def _on_timeout(p=proc) -> None:
+            if p.poll() is None:
+                timed_out.set()
+                _kill_process_tree(p.pid)
+
+        watchdog = threading.Timer(APPLY_TIMEOUT, _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+
         proc.stdin.write(agent_prompt)
         proc.stdin.close()
 
@@ -398,6 +464,8 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                     msg = json.loads(line)
                     msg_type = msg.get("type")
                     if msg_type == "assistant":
+                        if msg.get("error"):
+                            claude_errors.append(str(msg["error"]))
                         for block in msg.get("message", {}).get("content", []):
                             bt = block.get("type")
                             if bt == "text":
@@ -436,7 +504,9 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                             "cost_usd": msg.get("total_cost_usd", 0),
                             "turns": msg.get("num_turns", 0),
                         }
-                        text_parts.append(msg.get("result", ""))
+                        text_parts.append(msg.get("result", "") or "")
+                        if msg.get("is_error"):
+                            claude_errors.append(str(msg.get("result") or msg.get("subtype") or ""))
                 except json.JSONDecodeError:
                     text_parts.append(line)
                     lf.write(line + "\n")
@@ -444,6 +514,12 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         proc.wait(timeout=300)
         returncode = proc.returncode
         proc = None
+
+        if timed_out.is_set():
+            elapsed = int(time.time() - start)
+            add_event(f"[W{worker_id}] TIMEOUT ({elapsed}s)")
+            update_state(worker_id, status="failed", last_action=f"TIMEOUT ({elapsed}s)")
+            return "failed:timeout", int((time.time() - start) * 1000)
 
         if returncode and returncode < 0:
             return "skipped", int((time.time() - start) * 1000)
@@ -493,6 +569,17 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                     return f"failed:{reason}", duration_ms
             return "failed:unknown", duration_ms
 
+        # No RESULT line: if Claude Code itself failed, the job is retried
+        # instead of being marked failed.
+        if not claude_errors and returncode and not stats:
+            claude_errors.append(output[-500:])  # crashed before any result message
+        kind = _classify_claude_failure(claude_errors)
+        if kind:
+            detail = " ".join(claude_errors)[:160].replace("\n", " ")
+            add_event(f"[W{worker_id}] Claude {kind} problem: {detail[:50]}")
+            update_state(worker_id, status="idle", last_action=f"Claude {kind} problem")
+            return f"infra:{kind}:{detail}", duration_ms
+
         add_event(f"[W{worker_id}] NO RESULT ({elapsed}s)")
         update_state(worker_id, status="failed", last_action=f"no result ({elapsed}s)")
         return "failed:no_result_line", duration_ms
@@ -509,6 +596,8 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         update_state(worker_id, status="failed", last_action=f"ERROR: {str(e)[:25]}")
         return f"failed:{str(e)[:100]}", duration_ms
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         with _claude_lock:
             _claude_procs.pop(worker_id, None)
         if proc is not None and proc.poll() is None:
@@ -568,6 +657,7 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
     continuous = limit == 0
     jobs_done = 0
     empty_polls = 0
+    limit_pauses = 0  # Claude usage-limit pauses in a row
     port = BASE_CDP_PORT + worker_id
 
     while not _stop_event.is_set():
@@ -608,12 +698,51 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                 release_lock(job["url"])
                 add_event(f"[W{worker_id}] Skipped: {job['title'][:30]}")
                 continue
+            elif result.startswith("infra:"):
+                # Not the job's fault: put it back without counting an attempt.
+                release_lock(job["url"])
+                _, kind, detail = result.split(":", 2)
+                if kind == "auth":
+                    global _halt_reason
+                    _halt_reason = (
+                        f"Claude Code could not authenticate or bill ({detail}). "
+                        "Run `claude` once to log in / check your plan, then re-run apply."
+                    )
+                    _stop_event.set()
+                    break
+                limit_pauses += 1
+                if limit_pauses > _LIMIT_MAX_PAUSES:
+                    _halt_reason = f"Claude Code still limited after {_LIMIT_MAX_PAUSES} pauses ({detail})."
+                    _stop_event.set()
+                    break
+                wait = min(_LIMIT_PAUSE_BASE * (2 ** (limit_pauses - 1)), _LIMIT_PAUSE_MAX)
+                add_event(f"[W{worker_id}] Claude limit/outage -- pausing {wait // 60} min, job kept in queue")
+                update_state(worker_id, status="idle", last_action=f"paused {wait // 60}m (Claude limit)")
+                if chrome_proc:
+                    cleanup_worker(worker_id, chrome_proc)
+                    chrome_proc = None
+                if _stop_event.wait(timeout=wait):
+                    break
+                continue
+            elif result == "applied" and dry_run:
+                limit_pauses = 0
+                release_lock(job["url"])
+                add_event(f"[W{worker_id}] Dry run OK (not submitted): {job['title'][:30]}")
             elif result == "applied":
+                limit_pauses = 0
                 mark_result(job["url"], "applied", duration_ms=duration_ms)
+                try:
+                    from applypilot.tracking import record_application
+                    record_application(job["url"], method="auto", agent_model=model,
+                                       duration_ms=duration_ms)
+                except Exception:
+                    # `applypilot applications` backfills missing records.
+                    logger.exception("Could not archive application for %s", job["url"])
                 applied += 1
                 update_state(worker_id, jobs_applied=applied,
                              jobs_done=applied + failed)
             else:
+                limit_pauses = 0
                 reason = result.split(":", 1)[-1] if ":" in result else result
                 mark_result(job["url"], "failed", reason,
                             permanent=_is_permanent_failure(result),
@@ -667,8 +796,9 @@ def main(limit: int = 1, target_url: str | None = None,
         poll_interval: Seconds between DB polls when queue is empty.
         workers: Number of parallel workers (default 1).
     """
-    global POLL_INTERVAL
+    global POLL_INTERVAL, _halt_reason
     POLL_INTERVAL = poll_interval
+    _halt_reason = None
     _stop_event.clear()
 
     config.ensure_dirs()
@@ -786,6 +916,9 @@ def main(limit: int = 1, target_url: str | None = None,
             f"(${totals['cost']:.3f})[/bold]"
         )
         console.print(f"Logs: {config.LOG_DIR}")
+        if _halt_reason:
+            console.print(f"\n[bold red]Stopped early:[/bold red] {_halt_reason}")
+            console.print("[dim]No job was marked failed because of this; they are still queued.[/dim]")
 
     except KeyboardInterrupt:
         pass

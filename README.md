@@ -117,7 +117,7 @@ Your personal data in one structured file: contact info, work authorization, com
 Job search queries, target titles, locations, boards. Run multiple searches with different parameters.
 
 ### `.env`
-API keys and runtime config: `GEMINI_API_KEY`, `LLM_MODEL`, `CAPSOLVER_API_KEY` (optional).
+API keys and runtime config: `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` (with optional `ANTHROPIC_MODEL`), `LLM_MODEL`, `CAPSOLVER_API_KEY` (optional). Set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` to trace Claude calls in LangSmith (`pip install applypilot[tracing]`).
 
 ### Package configs (shipped with ApplyPilot)
 - `config/employers.yaml` - Workday employer registry (48 preconfigured)
@@ -158,6 +158,11 @@ applypilot apply --gen --url URL       # generate prompt file for manual debuggi
 
 ---
 
+### Applications and Outreach
+Each submitted application is copied to `~/.applypilot/applications/<date>_<company>_<title>/` with the resume, cover letter and job description that were used, and listed by `applypilot applications`.
+
+`applypilot outreach` writes an `outreach.md` in that folder: who to look for at the company, a connection note for each kind of person, a follow-up message and questions to ask. `--find-people` and `--send` drive a logged-in LinkedIn session. Sending is opt-in and capped (`APPLYPILOT_LINKEDIN_DAILY_CAP`, default 15). Automated requests are against LinkedIn's terms, so use them at your own risk.
+
 ## CLI Reference
 
 ```
@@ -176,6 +181,15 @@ applypilot apply --dry-run              # Fill forms without submitting
 applypilot apply --continuous           # Run forever, polling for new jobs
 applypilot apply --headless             # Headless browser mode
 applypilot apply --url URL              # Apply to a specific job
+applypilot applications                 # List submitted applications
+applypilot applications --show 3        # Resume, cover letter and job description used
+applypilot applications --set-status 3 --to interview
+applypilot applications --export apps.csv
+applypilot outreach                     # Write a LinkedIn outreach plan per applied job
+applypilot outreach --login             # Sign in to LinkedIn in the outreach browser (once)
+applypilot outreach --find-people       # Find people at each company and draft notes
+applypilot outreach --send              # Send the drafted connection requests (capped per day)
+applypilot autopilot --every 6          # Discover, score, tailor, apply and plan outreach in a loop
 applypilot status                       # Pipeline statistics
 applypilot dashboard                    # Open HTML results dashboard
 ```
